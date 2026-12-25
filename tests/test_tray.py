@@ -93,10 +93,13 @@ class TrayTests(unittest.TestCase):
             def edit():
                 spins[2][2].get_value_as_int.return_value = 30
                 spins[2][2].get_value_as_int.side_effect = None
+                spins[3][2].get_value_as_int.side_effect = None
+                spins[3][2].get_value_as_int.return_value = 20
                 return gtk.ResponseType.OK
             dialog.run.side_effect = edit
             self.app['preferences_dialog'](gtk)
-            apply.assert_called_once_with(dict(self.defaults, lock_delay_seconds=30), self.old)
+            apply.assert_called_once_with(dict(self.defaults, lock_delay_seconds=30,
+                                              idle_delay_seconds=20), self.old)
             dialog.destroy.assert_called_once()
 
     def test_tray_menu_callbacks(self):

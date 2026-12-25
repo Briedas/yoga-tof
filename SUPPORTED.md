@@ -19,6 +19,6 @@ Run `python3 -I -S yoga-tof.py --check` without sudo. It reads device metadata o
 
 After a successful check and installation, pause the service with `python3 -I -S yoga-tof.py --pause`. Run `python3 -I -S yoga-tof.py --watch` to preview readings. At the `[y/N]` prompt, press Enter to exit the preview. You can also press Ctrl+C. Then run `python3 -I -S yoga-tof.py --resume`.
 
-The sensor reports `NEAR`, `BETWEEN`, `FAR` or `UNKNOWN`. The distance thresholds use the raw `v1` field. An invalid reading alone cannot trigger a lock or wake the display.
+The sensor reports `NEAR`, `BETWEEN`, `FAR` or `UNKNOWN`. The distance thresholds use the raw `v1` field. On the tested laptop, the app requires `v3 = 0` for every far reading during the lock countdown. An uncertain reading resets the countdown and keeps the previous lighting state until reliable readings or user activity resume. Intermittent readings may delay automatic locking. Keep the KDE lock timeout enabled.
 
 For a compatibility report, share the laptop model, distribution, kernel version, Plasma version and which features worked. Omit serial numbers, usernames and full logs.

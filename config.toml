@@ -7,6 +7,7 @@
 near_raw = 750                 # 100–2999
 far_raw = 1100                 # 101–3000
 lock_delay_seconds = 15        # 6–600 seconds far after input becomes idle
+idle_delay_seconds = 10        # 3–60 seconds without activity before dim/lock timers start
 
 [lighting]
 # Percentage of the current internal display brightness to KEEP when dimmed.

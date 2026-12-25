@@ -222,6 +222,7 @@ SCHEMA = {
         'near_raw': (750, 100, 2999),
         'far_raw': (1100, 101, 3000),
         'lock_delay_seconds': (15, 6, 600),
+        'idle_delay_seconds': (10, 3, 60),
     },
     'lighting': {
         'dim_percent': (80, 1, 100),
@@ -300,10 +301,12 @@ def classify(r):
     state, event, v1, v2, v3 = r
     if (state, event) != (2, 4) or not (100 <= v1 <= 3000 and 0 <= v2 <= 100 and v3 in (0, 1)):
         return 'invalid'
-    if v1 <= prefs['near_raw'] and v2 >= 85 and v3 == 1:
-        return 'near'
+    if v1 <= prefs['near_raw']:
+        # A weak reading at the desk is not evidence of moving farther away.
+        return 'near' if v2 >= 85 and v3 == 1 else 'invalid'
     if v1 >= prefs['far_raw']:
-        return 'far'
+        # Require the departure flag throughout the lighting and lock timers.
+        return 'far' if v3 == 0 else 'invalid'
     return 'between'
 
 
@@ -346,7 +349,7 @@ class Presence:
         if self.since is None:
             self.since = now
         elapsed = now - self.since
-        if elapsed >= prefs['lock_delay_seconds'] and report[4] == 0:
+        if elapsed >= prefs['lock_delay_seconds']:
             self.since = None
             self.armed, self.left = False, True
             return 'depart'
@@ -491,10 +494,15 @@ class Lighting:
     def __init__(self):
         self.panel = self.keys = None
         self.original = self.dimmed = self.initial_keys = self.last_keys = None
+        self.dim_uncertain = False
         self.candidate = self.mode = None
+        self.candidate_since = None
         self.count = 0
         self.off = False
         self.last_check = 0
+        self.pending = set()
+        self.retry_at = 0
+        self.retry_delay = 1
         try:
             self.panel = Screen()
             print(f'Screen brightness {self.panel.get()}/{self.panel.maximum}', flush=True)
@@ -512,7 +520,13 @@ class Lighting:
     def brightness(self, dim):
         if self.panel is None:
             return
-        if dim and self.original is None:
+        if dim and self.dim_uncertain:
+            # A timed-out D-Bus call may have succeeded. Never dim twice or
+            # overwrite a manual adjustment while retrying.
+            if self.panel.get() == self.original:
+                self.panel.set(self.dimmed)
+            self.dim_uncertain = False
+        elif dim and self.original is None:
             current = self.panel.get()
             if current <= 1:
                 return
@@ -520,12 +534,15 @@ class Lighting:
             if target == current:
                 return
             self.original, self.dimmed = current, target
+            self.dim_uncertain = True
             self.panel.set(target)
+            self.dim_uncertain = False
         elif not dim and self.original is not None:
             # If the user moved the slider while dimmed, retain the new value.
             if abs(self.panel.get() - self.dimmed) <= max(1, self.panel.maximum // 100):
                 self.panel.set(self.original)
             self.original = self.dimmed = None
+            self.dim_uncertain = False
 
     def keyboard(self, mode):
         if self.keys is None:
@@ -537,45 +554,78 @@ class Lighting:
             self.last_keys = value
             self.keys.set(value)
 
-    def change(self, mode):
-        if self.mode == mode:
+    def change(self, mode, now=None):
+        if now is None:
+            now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if self.mode != mode:
+            self.mode = mode
+            self.pending = {'screen', 'keyboard'}
+            self.retry_delay = 1
+        elif not self.pending or now < self.retry_at:
             return
-        self.mode = mode
-        ok = True
-        for apply, arg in ((self.brightness, mode != 'near'), (self.keyboard, mode)):
+        for key, apply, arg in (('screen', self.brightness, mode != 'near'),
+                                ('keyboard', self.keyboard, mode)):
+            if key not in self.pending:
+                continue
             try:
                 apply(arg)
+                self.pending.remove(key)
             except CONTROL_ERRORS as exc:
-                ok = False
-                print('Lighting error:', exc, flush=True)
-        if not ok or not self.panel or not self.keys:
+                print(f'{key} lighting error:', exc, flush=True)
+        if self.pending:
+            self.retry_at = now + self.retry_delay
+            self.retry_delay = min(30, self.retry_delay * 2)
+            return
+        if not self.panel or not self.keys:
             return
         label = {'near': 'NEAR', 'between': 'BETWEEN', 'far': 'FAR'}[mode]
         percent = prefs[f'keyboard_{mode}_percent']
         print(f'{label} · keyboard backlight {percent}%', flush=True)
 
-    def observe(self, label, free, now):
+    def activity(self, now):
+        """Cancel pending dimming and undo only our own lighting changes."""
+        if self.off:
+            return
+        self.candidate, self.count = None, 0
+        if self.mode != 'near' or self.pending:
+            self.change('near', now)
+            self.last_check = now
+        else:
+            self.maintain_keyboard(now)
+
+    def observe(self, label, free, now, still_idle=None):
+        if not free and not self.off:
+            self.activity(now)
+            return
         if label == 'invalid':
             # A missing target is not an arrival. Preserve both the last
             # lighting state and the brightness saved before dimming.
             self.candidate, self.count = None, 0
             return
-        # A keyboard or pointer event must not leave the keyboard dark.
-        if label == 'far' and not free:
-            label = 'near'
         if self.candidate != label:
             self.candidate, self.count = label, 0
+            self.candidate_since = now
         self.count += 1
         if self.count < 2:
+            return
+        if label != 'near' and now - self.candidate_since < 5:
             return
         if self.off:
             if label == 'near':
                 self.arrive()
             return
-        if self.mode != label:
-            self.change(label)
+        if self.mode != label or self.pending:
+            # Drain input that arrived during the sensor/lighting decision.
+            if label != 'near' and still_idle is not None and not still_idle():
+                self.activity(now)
+                return
+            self.change(label, now)
             self.last_check = now
-        elif label == 'near' and now - self.last_check >= 5:
+        elif label == 'near':
+            self.maintain_keyboard(now)
+
+    def maintain_keyboard(self, now):
+        if now - self.last_check >= 5:
             self.last_check = now
             try:
                 # The firmware may turn the light off even while someone is reading.
@@ -584,11 +634,17 @@ class Lighting:
             except CONTROL_ERRORS as exc:
                 print('Keyboard backlight error:', exc, flush=True)
 
-    def dark(self):
-        self.change('far')
-        self.off = True
+    def dark(self, fd, active):
+        # Lighting calls and sensor reads may block. Recheck the session and
+        # lock after them, before requesting DPMS off.
+        started = time.clock_gettime(time.CLOCK_BOOTTIME)
+        if (classify(sample(fd, 3)) != 'far' or not available(active)
+                or not kde('GetActive')
+                or time.clock_gettime(time.CLOCK_BOOTTIME) - started >= 2):
+            return
         try:
             power_off()
+            self.off = True
             print('KDE locked the session. Display power-off requested.', flush=True)
         except CONTROL_ERRORS as exc:
             print('KDE locked the session, but the display power-off request failed:', exc, flush=True)
@@ -612,6 +668,7 @@ class Lighting:
         except CONTROL_ERRORS as exc:
             print('Could not restore the keyboard backlight:', exc, flush=True)
         self.mode = self.candidate = None
+        self.pending.clear()
         self.count = 0
 
 
@@ -622,7 +679,7 @@ def monitor(fd, live=False):
     if kde('GetActive') or not available(active):
         raise RuntimeError('Unlock the screen and open the laptop lid.')
     load_config()
-    idle = Idle(3)
+    idle = Idle(prefs['idle_delay_seconds'])
     policy = Presence()
     light = Lighting() if live else None
     try:
@@ -676,10 +733,9 @@ def monitor_loop(fd, active, idle, policy, light):
         free = idle.check()
         event = policy.update(now, report, free)
         status = (classify(report), free)
-        if live and (policy.armed or policy.left or light.off or light.mode is not None
-                     or status[0] == 'invalid'):
+        if live and (policy.armed or policy.left or light.off or light.mode is not None):
             # While dark, only a confirmed approach should wake our own lock.
-            light.observe(status[0], free or light.off, now)
+            light.observe(status[0], free or own or light.off, now, None if own else idle.check)
         if status != old or event or now - last_log >= 5:
             state, sensor_event, v1, v2, v3 = report
             duration = int(now - policy.since) if policy.since is not None else 0
@@ -690,7 +746,7 @@ def monitor_loop(fd, active, idle, policy, light):
             last_log, old = now, status
         if event == 'ready':
             print('READY. Lighting control is active.' if live else
-                  f"READY. Step away for about {prefs['lock_delay_seconds'] + 10} s, then return.", flush=True)
+                  f"READY. Step away for about {prefs['idle_delay_seconds'] + prefs['lock_delay_seconds'] + 5} s, then return.", flush=True)
         elif event == 'warn':
             print('Lock countdown active. Return or move the mouse to cancel.', flush=True)
             if live:
@@ -705,7 +761,7 @@ def monitor_loop(fd, active, idle, policy, light):
                 print('PREVIEW. The screen would lock now. Return to the laptop.', flush=True)
             elif not kde('GetActive') and available(active) and idle.check():
                 final = sample(fd, 3)
-                if (classify(final) == 'far' and final[4] == 0 and idle.check()
+                if (classify(final) == 'far' and idle.check() and available(active)
                         and time.clock_gettime(time.CLOCK_BOOTTIME) - now < 2):
                     kde('Lock')
                     for _ in range(10):
@@ -717,8 +773,8 @@ def monitor_loop(fd, active, idle, policy, light):
                         raise RuntimeError('KDE did not confirm the lock. Check the Meta+L shortcut.')
                     print('KDE confirmed the screen lock.', flush=True)
                     # Locking itself can reset the Wayland idle timer.
-                    if available(active) and kde('GetActive') and classify(sample(fd, 3)) == 'far':
-                        light.dark()
+                    if available(active):
+                        light.dark(fd, active)
                 else:
                     policy = Presence()
             else:
@@ -739,7 +795,12 @@ def monitor_loop(fd, active, idle, policy, light):
             own, policy = False, Presence()
             light.off = False
             light.change('near')
-        time.sleep(1)
+        if live and free and not own and not light.off and light.mode is not None:
+            # Wake on Wayland activity instead of sleeping through a keypress.
+            if not idle.check(timeout=1) and available(active):
+                light.activity(time.clock_gettime(time.CLOCK_BOOTTIME))
+        else:
+            time.sleep(1)
 
 
 # KDE session integration. The installer runs as the normal user. Only a
@@ -807,7 +868,7 @@ def publish(value, ready=False):
 
 def ctl(*args, check=True):
     p = subprocess.run(['/usr/bin/systemctl', '--user', '--no-pager', *args],
-                       text=True, capture_output=True, timeout=40)
+                       text=True, capture_output=True, timeout=3 if args[0] == 'show' else 40)
     if p.returncode and check:
         raise RuntimeError(p.stderr.strip() or p.stdout.strip() or 'systemctl failed')
     return p
@@ -984,29 +1045,31 @@ def install():
                         '--generators=no', 'verify', str(UNITS / UNIT),
                         str(UNITS / TRAY)], check=True, timeout=20)
         ctl('daemon-reload')
-        ctl('enable', UNIT, TRAY)
-        ctl('restart', UNIT)
-        ctl('restart', TRAY)
-        time.sleep(1)
-        for name in before:
-            ctl('is-active', name)
+        # Upgrading must not undo Pause, Exit or disabled login startup.
+        for name, info in before.items():
+            fresh = previous[UNITS / name] is None
+            if fresh:
+                ctl('enable', name)
+            if fresh or info.get('ActiveState') in ('active', 'activating', 'failed'):
+                ctl('restart', name)
+                ctl('is-active', name)
         show_status()
     except BaseException:
         if changed:
             for name in before:
                 ctl('stop', name, check=False)
-                if before[name].get('UnitFileState') != 'enabled':
+                if previous[UNITS / name] is None:
                     ctl('disable', name, check=False)
             put_files(previous)
             ctl('daemon-reload', check=False)
         if created:
             revoke_rule()
         for name in before:
-            if before[name].get('ActiveState') == 'active':
+            if before[name].get('ActiveState') in ('active', 'activating'):
                 ctl('start', '--no-block', name, check=False)
         raise
     print('Settings:', CONFIG)
-    print('Installed. Open Yoga ToF in the KDE system tray. You can close this terminal.')
+    print('Installed. Existing pause and startup preferences were preserved.')
 
 
 def uninstall():
@@ -1062,6 +1125,7 @@ PREF_LABELS = {
     'near_raw': ('Near threshold', 'Raw sensor value'),
     'far_raw': ('Far threshold', 'Raw sensor value'),
     'lock_delay_seconds': ('Lock delay', 'seconds'),
+    'idle_delay_seconds': ('Wait after activity', 'seconds'),
     'dim_percent': ('Keep screen brightness', '% of current brightness'),
     'keyboard_near_percent': ('Keyboard · near', '%'),
     'keyboard_between_percent': ('Keyboard · intermediate', '%'),
@@ -1173,13 +1237,45 @@ def preferences_dialog(Gtk):
 def tray():
     import tempfile
     Indicator, GLib, Gtk = tray_imports()
+    from gi.repository import Gio
     # Private, short-lived paths avoid modifying system icon themes or requiring sudo.
     with tempfile.TemporaryDirectory(prefix='yoga-tof-icons-') as tmp:
         icons = write_tray_icons(Path(tmp))
-        return tray_menu(Indicator, GLib, Gtk, tmp, icons)
+        return tray_menu(Indicator, GLib, Gtk, tmp, icons, Gio)
 
 
-def tray_menu(Indicator, GLib, Gtk, icon_dir, icons):
+def watch_unit(Gio, GLib, refresh):
+    """Coalesce systemd change signals and keep a slow fallback status check."""
+    service = 'org.freedesktop.systemd1'
+    root = '/org/freedesktop/systemd1'
+    path = root + '/unit/' + UNIT.replace('-', '_2d').replace('.', '_2e')
+    queued = False
+
+    def update():
+        nonlocal queued
+        queued = False
+        refresh()
+        return False
+
+    def changed(*_):
+        nonlocal queued
+        if not queued:
+            queued = True
+            GLib.timeout_add(200, update)
+
+    try:
+        connection = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        connection.call_sync(service, root, service + '.Manager', 'Subscribe', None, None,
+                             Gio.DBusCallFlags.NONE, 1500, None)
+        connection.signal_subscribe(service, 'org.freedesktop.DBus.Properties',
+                                    'PropertiesChanged', path, None,
+                                    Gio.DBusSignalFlags.NONE, changed)
+        return connection
+    except GLib.Error:
+        return None
+
+
+def tray_menu(Indicator, GLib, Gtk, icon_dir, icons, Gio=None):
     app = Indicator.Indicator.new('yoga-tof', icons['unknown'],
                                    Indicator.IndicatorCategory.HARDWARE)
     app.set_icon_theme_path(icon_dir)
@@ -1224,6 +1320,8 @@ def tray_menu(Indicator, GLib, Gtk, icon_dir, icons):
             return
         try:
             refresh()
+            if not state:
+                raise RuntimeError('Cannot read the service state. Try again in a moment.')
             if action == 'auto':
                 cmd = 'disable' if state.get('UnitFileState') == 'enabled' else 'enable'
                 ctl(cmd, UNIT)
@@ -1269,9 +1367,11 @@ def tray_menu(Indicator, GLib, Gtk, icon_dir, icons):
     entry('Exit', exit_app)
     menu.show_all()
     app.set_menu(menu)
+    # Keep a reference to the shared bus connection throughout Gtk.main().
+    connection = watch_unit(Gio, GLib, refresh) if Gio is not None else None
     refresh()
     app.set_status(Indicator.IndicatorStatus.ACTIVE)
-    GLib.timeout_add_seconds(2, refresh)
+    GLib.timeout_add_seconds(30 if connection is not None else 2, refresh)
     publish('Tray indicator running', ready=True)
     Gtk.main()
 
@@ -1344,12 +1444,15 @@ def main():
             os.setuid(uid)
             CONFIG = Path(pwd.getpwuid(uid).pw_dir) / '.config/yoga-tof/config.toml'
         verify(fd, path, desc)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('Sensor busy. Pause Yoga ToF or close the other sensor test.')
         if args.watch or args.live or BACKGROUND:
             def stop(*_):
                 raise KeyboardInterrupt
             signal.signal(signal.SIGTERM, stop)
             signal.signal(signal.SIGHUP, stop)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return monitor(fd, args.live or BACKGROUND)
         describe(fd)
         if sys.stdin.isatty() and input('Start the 60-second sensor test? [y/N] ').strip().lower() in ('y', 'yes'):
