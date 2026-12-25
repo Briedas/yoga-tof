@@ -1,0 +1,43 @@
+# Yoga ToF
+
+Automatic screen locking and adaptive lighting for **KDE Plasma on Wayland**. Yoga ToF reads the laptop’s built-in time-of-flight sensor locally, without using the camera.
+
+| When you… | Default behavior |
+| --- | --- |
+| Sit nearby | Restore screen brightness and light the keyboard |
+| Lean back | Reduce screen brightness to 80% of its previous level and halve the keyboard light |
+| Walk away | Turn off the keyboard light, then lock KDE and switch off the display after 15 seconds of confirmed absence while idle |
+| Return | Wake the display. KDE still handles authentication |
+
+Tested on the [Lenovo Yoga Slim 7 Carbon 14ACN6](SUPPORTED.md) running Bazzite 45. Keep KDE’s own lock timeout enabled as a fallback.
+
+## Install
+
+Run these commands from the project directory in an unlocked KDE session. Check [requirements](SUPPORTED.md#requirements) first.
+
+```sh
+python3 -I -S yoga-tof.py --check
+python3 -I -S yoga-tof.py --install
+```
+
+Continue only if the check finds a matching sensor. Run as your regular user. The installer may request `sudo` to grant read access to the sensor. It starts two user services and adds a tray indicator.
+
+## System tray
+
+The person icon is light when you are near, gray at an intermediate distance, dark when you are away, and outlined when detection is paused or the reading is unknown. If Plasma hides it, set Yoga ToF to **Always shown** under the system tray settings.
+
+Open **Settings** from the tray, adjust thresholds, lock delay or lighting and select **Save & Apply**. Use **Pause** to temporarily stop detection or **Exit** to stop detection and close the indicator until the next login. Disable detection at startup from the menu if you do not want it to start automatically at login. To reopen the indicator and resume detection, run `python3 -I -S yoga-tof.py --resume`.
+
+## Configure
+
+Edit `~/.config/yoga-tof/config.toml`. The installer copies [the defaults](config.toml) once and preserves your edits. Validate the file before restarting the service.
+
+```sh
+python3 -I -S yoga-tof.py --check-config && systemctl --user restart yoga-tof.service
+```
+
+To remove the services and the sensor rule while keeping your settings, run `python3 -I -S yoga-tof.py --uninstall`.
+
+## License
+
+[MIT](LICENSE)

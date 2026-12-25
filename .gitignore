@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*.log
+*.bak
+*~
+.env
+.env.*
+.venv/
+.idea/
+.vscode/
+.DS_Store
+*.zip
+config.local.toml

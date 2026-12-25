@@ -1,0 +1,18 @@
+# Yoga ToF · ~/.config/yoga-tof/config.toml
+# Edit the installed copy, then validate and restart as shown in README.md.
+# All values are integers. Missing keys use the built-in defaults.
+
+[presence]
+# Raw ITE5000 report 3 values, with near_raw < far_raw. Units are unverified.
+near_raw = 750                 # 100–2999
+far_raw = 1100                 # 101–3000
+lock_delay_seconds = 15        # 6–600 seconds far after input becomes idle
+
+[lighting]
+# Percentage of the current internal display brightness to KEEP when dimmed.
+dim_percent = 80               # 1–100, use 100 to keep the current brightness
+# Percentage of maximum keyboard backlight, rounded to a hardware step.
+# On a two-step keyboard use 0 (off), 50 (low), or 100 (high).
+keyboard_near_percent = 100    # 0–100
+keyboard_between_percent = 50  # 0–100
+keyboard_far_percent = 0       # 0–100
